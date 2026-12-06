@@ -2,10 +2,10 @@
 
 Python backend for [`repl-protocol`](https://github.com/egao1980/repl-protocol): a live Python process you drive from Lisp with the same CLOS API as a live Lisp image. Eval with state, output, interrupt, a debugger with frames, stepping, inspector, look-up, redefinition, trace.
 
-- Works with Python 3.9 and newer. Tested on 3.9, 3.12, 3.13 and 3.14 (macOS). Windows is untested.
+- Works with Python 3.9 and newer. Tested on 3.9, 3.12, 3.13 and 3.14 (macOS). CI runs the suite on Linux, macOS and Windows with the runner's Python.
 - The Python side is one file, `python/repl_server.py`, standard library only. It does for Python what Swank does for Lisp.
 - Lisp and the helper talk over a loopback TCP socket, one JSON object per line (`json-protocol` with jzon, `io-socket`).
-- Alpha: the API follows repl-protocol 0.4.0, which is new as well.
+- Alpha: the API follows repl-protocol 0.4, which is new as well.
 
 ```lisp
 (asdf:load-system "repl-backend-python")
