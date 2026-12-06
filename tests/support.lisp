@@ -30,6 +30,16 @@
       (first (eval-result-values result))
       result))
 
+(defun python-at-least-p (conn major minor)
+  "True when CONN's Python is version MAJOR.MINOR or newer."
+  (destructuring-bind (have-major have-minor &rest more)
+      (mapcar (lambda (part) (parse-integer part :junk-allowed t))
+              (uiop:split-string (connection-info-version (repl-connection-info conn))
+                                 :separator "."))
+    (declare (ignore more))
+    (or (> have-major major)
+        (and (= have-major major) (>= have-minor minor)))))
+
 (defun restart-named (state name)
   (let ((restart (find name (debugger-state-restarts state)
                        :key #'restart-info-name :test #'string-equal)))

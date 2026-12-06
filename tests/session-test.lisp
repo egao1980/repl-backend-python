@@ -217,7 +217,8 @@
             (ok (search "b = double(a)" (debugger-state-condition s)))
             (ok (equal (repl-eval-in-frame conn 0 "a") "2") "live locals")))
         (testing "an assignment in a live frame changes the run"
-          (when (search "3.13" (connection-info-version (repl-connection-info conn)))
+          ;; frame.f_locals writes through since Python 3.13 (PEP 667)
+          (when (python-at-least-p conn 3 13)
             (repl-eval-in-frame conn 0 "a = 10")
             (ok (equal (repl-eval-in-frame conn 0 "a") "10"))))
         (testing ":into enters the callee, :out leaves it"
@@ -230,7 +231,7 @@
             (ok (search "r" (debugger-state-condition s)))
             (let ((r (repl-step conn 0 :mode :out)))
               (ok (typep r 'eval-result))
-              (ok (member (value r) '("4" "20") :test #'equal))
+              (ok (equal (value r) (if (python-at-least-p conn 3 13) "20" "4")))
               (ok (null (repl-debugger-state conn))))))))
     (testing "CONTINUE goes on, ABORT gives up"
       (let ((state (repl-eval conn (lines "print('started')" "breakpoint()" "run(2)"))))
@@ -593,6 +594,15 @@
         (ok (equal (value (bt2:join-thread working)) "45"))
         (ok (typep stopped 'debugger-state))
         (ok (eq stopped (repl-debugger-state conn)))
+        (leave-debugger conn)))
+    (testing "threads and info answer while an evaluation runs"
+      (let ((worker (bt2:make-thread
+                     (lambda () (repl-eval conn (lines "import time" "time.sleep(60)") :timeout 30)))))
+        (sleep 0.3)
+        (ok (find "MainThread" (repl-list-threads conn) :key #'thread-info-name :test #'equal))
+        (ok (integerp (connection-info-pid (repl-connection-info conn))))
+        (repl-interrupt conn)
+        (ok (typep (bt2:join-thread worker) 'debugger-state))
         (leave-debugger conn)))))
 
 (deftest lifecycle
@@ -642,7 +652,9 @@
                          (append *python-command*
                                  (list (server-script) "--keep" "--token" "test-secret"
                                        "--port-file" (uiop:native-namestring port-file)))
-                         :output (merge-pathnames "log" directory) :error :output)))
+                         :output (merge-pathnames "log" directory) :error :output
+                         ;; a launcher such as `uv run` keeps Python as its child
+                         :process-group (and (process-protocol:supports-p :process-group) t))))
           (unwind-protect
                (let ((port (wait-until (lambda () (repl-backend-python::read-port-file port-file))
                                        20))
@@ -662,4 +674,4 @@
                               "the old client's stop is gone"))
                      (repl-disconnect conn)))
                  (ok (process-protocol:alive-p process)))
-            (process-protocol:kill process :force t)))))))
+            (repl-backend-python::kill-process process)))))))

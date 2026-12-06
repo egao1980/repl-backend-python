@@ -57,6 +57,9 @@ try:
 except ImportError:  # pragma: no cover
     select = None
 
+if sys.version_info < (3, 9):
+    sys.exit("repl_server.py needs Python 3.9 or newer, this is %s" % platform.python_version())
+
 SERVER_VERSION = "0.1.0"
 RESULT = "__repl_value__"
 PART_CAP = 100          # inspector: items, elements and attributes shown
@@ -459,6 +462,8 @@ class Server:
                 self.reply(request.get("id"), {"value": True})
             elif request.get("op") == "info":
                 self.reply(request.get("id"), {"value": self.info()})
+            elif request.get("op") == "threads":    # also while a run is busy
+                self.reply(request.get("id"), {"value": self.op_threads(request)})
             else:
                 self.requests.put(request)
         return True
