@@ -109,6 +109,16 @@ that already exited are dropped. → NIL"
     (process-protocol:process-error () nil))
   nil)
 
+(defun remove-log-file (file &optional (seconds 5))
+  "Delete FILE. Windows refuses while a dying helper (or the interpreter its
+launcher started) still has it open, so retry for SECONDS. → true when gone"
+  (loop with deadline = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
+        do (unless (probe-file file) (return t))
+           (handler-case (progn (delete-file file) (return t))
+             (file-error ()
+               (when (> (get-internal-real-time) deadline) (return nil))
+               (sleep 0.1)))))
+
 (defun temporary-file (stamp type)
   (merge-pathnames (format nil "repl-python-~A.~A" stamp type) (uiop:temporary-directory)))
 
@@ -170,5 +180,5 @@ killed with everything it started."
           (kill-process process)
           (reap-process process))))
   (when (connection-log-file conn)
-    (uiop:delete-file-if-exists (connection-log-file conn)))
+    (remove-log-file (connection-log-file conn)))
   conn)
