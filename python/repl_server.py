@@ -493,8 +493,9 @@ class Server:
         if hasattr(signal, "pthread_kill"):
             signal.pthread_kill(self.main.ident, signal.SIGINT)  # also ends a sleep
         else:
-            import _thread
-            _thread.interrupt_main()
+            # Windows: the C handler also sets the event time.sleep waits on;
+            # _thread.interrupt_main() only sets the flag
+            signal.raise_signal(signal.SIGINT)
 
     def on_sigint(self, signum, frame):
         if self.in_user > 0:

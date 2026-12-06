@@ -65,7 +65,8 @@
         (ok (equal (eval-result-output r) (lines "one" "two" "three" "")))))
     (testing "bytes written to fd 1 by a child process"
       (let ((r (repl-eval conn (lines "import subprocess, sys" "print('before')"
-                                      "subprocess.run([sys.executable, '-c', 'print(\"child\")'])"
+                                      ;; bytes, so a Windows child does not write CRLF
+                                      "subprocess.run([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(b\"child\\\\n\")'])"
                                       "print('after')"))))
         (ok (equal (eval-result-output r) (lines "before" "child" "after" "")))))
     (testing "unicode in values and output"
