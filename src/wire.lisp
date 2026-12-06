@@ -313,7 +313,7 @@ late reply is dropped, though a stop in it still joins the debugger stack."
            (error 'repl-protocol-error :message message))
           (t (error 'repl-remote-error :reason message)))))
 
-(defun parse-location (object)
+(defun json-location (object)
   (make-instance 'source-location :file (jget object "file")
                                   :line (jget object "line")
                                   :snippet (jget object "snippet")))
@@ -330,7 +330,7 @@ late reply is dropped, though a stop in it still joins the debugger stack."
                                                      :error
                                                      :warning)
                                        :message (jget note "message")
-                                       :location (parse-location note)))))
+                                       :location (json-location note)))))
 
 (defun parse-result (conn result)
   "EVAL-RESULT, or COMPILE-RESULT for a compile (its output goes to the session's)."
