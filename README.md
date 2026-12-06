@@ -59,7 +59,7 @@ An error does not end the request. `repl-eval` returns a `debugger-state`; the f
 | `:break-on-error` `:backtrace` `:frame-locals` `:frame-source` `:eval-in-frame` | An uncaught exception is a stop with restarts `ABORT` and `RETRY`. Frames come from the traceback, innermost first. An error inside `repl-eval-in-frame` opens a deeper level. |
 | `:step` | `breakpoint()` in your code is a live stop with restarts `ABORT` and `CONTINUE`. `repl-step conn frame :mode :into / :next / :out` moves line by line. |
 | `:inspect` `:inspect-frame-var` `:inspect-condition` | Views with the type, items or elements (first 100) and attributes; `repl-inspect-part` goes deeper, `repl-inspector-pop` / `-next` move in the history. |
-| `:describe` `:documentation` `:arglist` `:completions` `:apropos` `:find-definitions` | `inspect` and `rlcompleter` on dotted names. |
+| `:describe` `:documentation` `:arglist` `:completions` `:apropos` `:find-definitions` | `inspect` and `rlcompleter` on dotted names. A look-up never imports: a `:context` module that is not loaded signals `repl-remote-error` ("module X is not loaded; load it first"). |
 | `:trace-function` `:trace-values` `:trace-all` | `repl-trace conn "pkg.func"` wraps one function. `repl-trace conn :all` reports every Python-level call made during evaluations. Entries are `:trace` events: `0: add(4, b=4)`, `0: add returned 8`. |
 | `:threads` | `threading.enumerate()`. |
 
@@ -76,6 +76,7 @@ Missing on purpose: `:restarts` (Python has none of its own), `:restart-frame`, 
 - **Reload** compiles the module again from its source each time. It reloads the named module only, as `importlib.reload` does.
 - **Live frames.** Assigning to a local with `repl-eval-in-frame` changes the running frame on Python 3.13 and newer (PEP 667).
 - **Class patching** covers `repl-compile-string` (and classes of the same module). A class with a different metaclass or layout cannot be patched; you get a warning note and the new class.
+- **Look-ups do not import (0.1.2).** `repl-describe`, `repl-documentation`, `repl-arglist`, `repl-completions`, `repl-apropos`, `repl-find-definitions` and `repl-trace` take their `:context` from `sys.modules` only. `repl-eval`, `repl-compile-string`, `repl-inspect` and `repl-load-system` still import: they run code anyway. A look-up can still run code of objects that are already loaded: a property or `__getattr__` on a dotted name, `__repr__` in `repl-describe`.
 - **If the helper dies**, waiting and later calls signal `repl-connection-error`. `repl-disconnect conn :kill t` kills the process and what it started.
 
 ## Attach to a running helper
