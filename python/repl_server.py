@@ -603,6 +603,16 @@ class Server:
         module = sys.modules.get(context) or importlib.import_module(context)
         return module.__dict__
 
+    def loaded_namespace(self, context):
+        """Globals of module CONTEXT when it is already loaded; default __main__.
+        Look-ups use this: they never import, so they never run a module's code."""
+        if not context or context == "__main__":
+            return self.namespace_main.__dict__
+        module = sys.modules.get(context)
+        if module is None:
+            raise _Fail("remote", "module %s is not loaded; load it first" % context)
+        return module.__dict__
+
     def remember_source(self, code, prefix="repl"):
         """A file name for CODE that tracebacks and inspect can read lines from."""
         name = "<%s-%d>" % (prefix, next(self.counter))
@@ -1181,8 +1191,8 @@ class Server:
 
     def resolve(self, name, context):
         """→ (object, owner, attribute) for dotted NAME in CONTEXT's namespace,
-        the builtins, or the loaded modules."""
-        namespace = self.namespace(context)
+        the builtins, or the loaded modules. CONTEXT must be loaded already."""
+        namespace = self.loaded_namespace(context)
         parts = name.strip().split(".")
         if not all(part.isidentifier() for part in parts):
             raise _Fail("remote", "not a dotted name: %r" % name)
@@ -1283,7 +1293,7 @@ class Server:
         return signature
 
     def op_completions(self, request):
-        completer = rlcompleter.Completer(self.namespace(request.get("context")))
+        completer = rlcompleter.Completer(self.loaded_namespace(request.get("context")))
         found = []
         for state in range(1000):
             try:
@@ -1311,7 +1321,7 @@ class Server:
                         and not (public and name.startswith("_"))):
                     found.append(prefix + name)
 
-        scan("", list(self.namespace(request.get("context"))))
+        scan("", list(self.loaded_namespace(request.get("context"))))
         scan("", dir(builtins))
         for module_name, module in sorted(list(sys.modules.items())):
             names = getattr(module, "__dict__", None)

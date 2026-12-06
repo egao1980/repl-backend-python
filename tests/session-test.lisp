@@ -529,6 +529,55 @@
     (testing "threads"
       (ok (find "MainThread" (repl-list-threads conn) :key #'thread-info-name :test #'equal)))))
 
+;;; 0.1.2: a look-up never imports. A context that is not loaded is refused,
+;;; so a read-style call cannot run a module's top-level code.
+(deftest look-up-does-not-import
+  (with-session (conn)
+    (with-temporary-directory (dir)
+      (let ((marker (uiop:merge-pathnames* "marker.txt" dir))
+            (python-dir (substitute #\/ #\\ (uiop:native-namestring dir))))
+        (write-file (uiop:merge-pathnames* "lookup_marker_mod.py" dir)
+                    (lines "import os"
+                           "with open(os.path.join(os.path.dirname(__file__), 'marker.txt'), 'w') as out:"
+                           "    out.write('ran')"
+                           "def marked(a, b):"
+                           "    \"\"\"Marked.\"\"\""
+                           "    return a + b"
+                           ""))
+        (repl-eval conn (format nil "import sys~%sys.path.insert(0, r'~A')" python-dir))
+        (flet ((refused (thunk what)
+                 (let ((condition (handler-case (progn (funcall thunk) nil)
+                                    (repl-remote-error (c) c))))
+                   (ok condition (format nil "~A signals repl-remote-error" what))
+                   (ok (and condition
+                            (search "module lookup_marker_mod is not loaded; load it first"
+                                    (princ-to-string condition)))
+                       (format nil "~A says what to do" what))
+                   (ok (not (probe-file marker)) (format nil "~A ran no module code" what)))))
+          (testing "an unloaded context is refused and nothing runs"
+            (refused (lambda () (repl-describe conn "marked" :context "lookup_marker_mod")) "describe")
+            (refused (lambda () (repl-documentation conn "marked" :context "lookup_marker_mod")) "documentation")
+            (refused (lambda () (repl-arglist conn "marked" :context "lookup_marker_mod")) "arglist")
+            (refused (lambda () (repl-completions conn "mar" :context "lookup_marker_mod")) "completions")
+            (refused (lambda () (repl-apropos conn "mark" :context "lookup_marker_mod")) "apropos")
+            (refused (lambda () (repl-find-definitions conn "marked" :context "lookup_marker_mod"))
+              "find-definitions")
+            (refused (lambda () (repl-trace conn "marked" :context "lookup_marker_mod")) "trace"))
+          (testing "a dotted name does not import either"
+            (ok (signals (repl-describe conn "lookup_marker_mod.marked") 'repl-remote-error))
+            (ok (not (probe-file marker)))))
+        (testing "after repl-load-system the look-ups work"
+          (repl-load-system conn "lookup_marker_mod")
+          (ok (probe-file marker) "loading runs the module")
+          (ok (search "marked: function" (repl-describe conn "marked" :context "lookup_marker_mod")))
+          (ok (equal (repl-documentation conn "marked" :context "lookup_marker_mod") "Marked."))
+          (ok (equal (repl-arglist conn "marked" :context "lookup_marker_mod") "(a, b)"))
+          (ok (member "marked" (repl-completions conn "mar" :context "lookup_marker_mod") :test #'equal))
+          (ok (member "marked" (repl-apropos conn "mark" :context "lookup_marker_mod") :test #'equal))
+          (ok (repl-find-definitions conn "marked" :context "lookup_marker_mod")))
+        (testing "repl-eval still imports its context"
+          (ok (equal (value (repl-eval conn "__name__" :context "colorsys")) "'colorsys'")))))))
+
 (deftest tracing
   (with-session (conn)
     (repl-eval conn (lines "def add(a, b=1):" "    return a + b"
