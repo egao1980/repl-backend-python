@@ -6,7 +6,7 @@
   (let ((command (uiop:getenv "REPL_BACKEND_PYTHON_COMMAND")))
     (if (and command (plusp (length command)))
         (uiop:split-string command :separator " ")
-        '("python3")))
+        (default-python-command)))
   "How the tests start Python; REPL_BACKEND_PYTHON_COMMAND overrides it.")
 
 (defun python-available-p ()

@@ -2,14 +2,18 @@
 
 ;;; Starting the helper, attaching to one, leaving.
 
+(defun default-python-command ()
+  "(\"python3\") when it is on PATH, else (\"python\") (Windows installs)."
+  (if (nth-value 1 (find-program "python3")) '("python3") '("python")))
+
 (defclass python-backend (repl-backend)
-  ((command :initarg :command :initform '("python3") :accessor backend-command
+  ((command :initarg :command :initform (default-python-command) :accessor backend-command
             :type list
             :documentation "Program and leading arguments that start Python; the
 helper script and its options are added after them."))
   (:documentation "Python sessions through python/repl_server.py."))
 
-(defun make-python-backend (&key (command '("python3")))
+(defun make-python-backend (&key (command (default-python-command)))
   "COMMAND starts the interpreter: (\"python3\"), (\"uv\" \"run\" \"python\"),
 (\"/venv/bin/python\") …"
   (check-type command cons)

@@ -10,4 +10,5 @@
            #:debugger-state-kind
            #:*server-script*
            #:server-script
-           #:*python-capabilities*))
+           #:*python-capabilities*
+           #:default-python-command))
