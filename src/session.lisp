@@ -105,7 +105,7 @@ disk. A class that exists in the module is patched in place."
        (in-stop conn "frame-locals" (cons "frame" frame))))
 
 (defmethod repl-frame-source ((conn python-connection) frame)
-  (parse-location (in-stop conn "frame-source" (cons "frame" frame))))
+  (json-location (in-stop conn "frame-source" (cons "frame" frame))))
 
 (defmethod repl-eval-in-frame ((conn python-connection) frame string
                                &key package context (timeout *repl-timeout*))
@@ -217,7 +217,7 @@ loaded modules. EXTERNAL-ONLY leaves out names that start with an underscore."
 (defmethod repl-find-definitions ((conn python-connection) name &key package context)
   (map 'list (lambda (entry)
                (make-instance 'xref-entry :name (jget entry "name")
-                                          :location (parse-location entry)))
+                                          :location (json-location entry)))
        (look-up conn "find-definitions" name package context)))
 
 ;;; Threads

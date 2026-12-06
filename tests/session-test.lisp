@@ -1,5 +1,20 @@
 (in-package #:repl-backend-python/tests)
 
+;;; The package uses REPL-PROTOCOL, so a DEFUN under one of its exported names
+;;; replaces the protocol's function for every backend in the image.
+(deftest protocol-functions-left-alone
+  (let ((own (asdf:system-source-directory "repl-backend-python")))
+    (do-external-symbols (symbol '#:repl-protocol)
+      (when (and (fboundp symbol)
+                 (not (typep (fdefinition symbol) 'generic-function))
+                 (not (macro-function symbol)))
+        (let ((file #+sbcl (let ((source (sb-introspect:find-definition-source (fdefinition symbol))))
+                             (sb-introspect:definition-source-pathname source))
+                    #-sbcl nil))
+          (when file
+            (ng (uiop:subpathp (translate-logical-pathname file) own)
+                (format nil "~(~A~) is not defined here" symbol))))))))
+
 ;;; What the shared conformance suite does not cover.
 
 (deftest eval-values
