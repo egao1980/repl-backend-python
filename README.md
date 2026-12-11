@@ -5,7 +5,7 @@ Python backend for [`repl-protocol`](https://github.com/egao1980/repl-protocol):
 - Works with Python 3.9 and newer. Tested on 3.9, 3.12, 3.13 and 3.14 (macOS). CI runs the suite on Linux, macOS and Windows with the runner's Python.
 - The Python side is one file, `python/repl_server.py`, standard library only. It does for Python what Swank does for Lisp.
 - Lisp and the helper talk over a loopback TCP socket, one JSON object per line (`json-protocol` with jzon, `io-socket`).
-- Alpha: the API follows repl-protocol 0.4, which is new as well.
+- Alpha: the API follows repl-protocol 0.6, which is new as well.
 
 ```lisp
 (asdf:load-system "repl-backend-python")
@@ -77,7 +77,7 @@ Missing on purpose: `:restarts` (Python has none of its own), `:restart-frame`, 
 - **Live frames.** Assigning to a local with `repl-eval-in-frame` changes the running frame on Python 3.13 and newer (PEP 667).
 - **Class patching** covers `repl-compile-string` (and classes of the same module). A class with a different metaclass or layout cannot be patched; you get a warning note and the new class.
 - **Look-ups do not import (0.1.2).** `repl-describe`, `repl-documentation`, `repl-arglist`, `repl-completions`, `repl-apropos`, `repl-find-definitions` and `repl-trace` take their `:context` from `sys.modules` only. `repl-eval`, `repl-compile-string`, `repl-inspect` and `repl-load-system` still import: they run code anyway. A look-up can still run code of objects that are already loaded: a property or `__getattr__` on a dotted name, `__repr__` in `repl-describe`.
-- **If the helper dies**, waiting and later calls signal `repl-connection-error`. `repl-disconnect conn :kill t` kills the process and what it started.
+- **If the helper dies**, waiting and later calls signal `repl-connection-error`. The listener gets `:closed` with a reason, once (0.2.0, repl-protocol 0.6.0): the process exited or was killed, or its socket closed. `repl-disconnect` sends none. `repl-disconnect conn :kill t` kills the process and what it started.
 
 ## Attach to a running helper
 

@@ -76,23 +76,26 @@
 
 (defun close-wire (conn &optional reason)
   "Mark CONN closed (REASON is kept for later errors), wake the waiters and
-free the socket. Idempotent. → CONN"
-  (bt2:with-lock-held ((wire-lock conn))
-    (unless (session-closed-p conn)
-      (setf (session-closed-p conn) t
-            (close-reason conn) (or reason "closed by client")))
-    (bt2:condition-broadcast (wire-cv conn)))
-  (unless (bt2:with-lock-held ((wire-lock conn))
-            (shiftf (released-p conn) t))
-    ;; shut down first: the reader's blocking read returns, then free the fd
-    (ignoring-wire-errors (io-socket:deadline-stream-shutdown (connection-stream conn)))
-    (let ((reader (reader-thread conn)))
-      (when (and reader (not (eq reader (bt2:current-thread))))
-        (loop repeat 200
-              while (bt2:thread-alive-p reader)
-              do (sleep 0.01))))
-    (ignoring-wire-errors (close (connection-stream conn) :abort t)))
-  conn)
+free the socket. Idempotent. → (values CONN closed), CLOSED true when this
+call marked it closed."
+  (let ((closed nil))
+    (bt2:with-lock-held ((wire-lock conn))
+      (unless (session-closed-p conn)
+        (setf (session-closed-p conn) t
+              (close-reason conn) (or reason "closed by client")
+              closed t))
+      (bt2:condition-broadcast (wire-cv conn)))
+    (unless (bt2:with-lock-held ((wire-lock conn))
+              (shiftf (released-p conn) t))
+      ;; shut down first: the reader's blocking read returns, then free the fd
+      (ignoring-wire-errors (io-socket:deadline-stream-shutdown (connection-stream conn)))
+      (let ((reader (reader-thread conn)))
+        (when (and reader (not (eq reader (bt2:current-thread))))
+          (loop repeat 200
+                while (bt2:thread-alive-p reader)
+                do (sleep 0.01))))
+      (ignoring-wire-errors (close (connection-stream conn) :abort t)))
+    (values conn closed)))
 
 ;;; Sending
 
@@ -115,8 +118,10 @@ free the socket. Idempotent. → CONN"
                  (list "write failed" e))))))
     (when failure
       (destructuring-bind (message cause) failure
-        ;; a line may be cut short: nothing more can be sent on this wire
-        (close-wire conn message)
+        ;; a line may be cut short: nothing more can be sent on this wire.
+        ;; 0.2.0: the process stopped reading: tell the listener (once)
+        (when (nth-value 1 (close-wire conn message))
+          (notify-listener conn :closed message))
         (error 'repl-connection-error :message message :cause cause)))))
 
 (defun post (conn op arguments &key (wait t))
@@ -285,17 +290,22 @@ late reply is dropped, though a stop in it still joins the debugger stack."
 (defun reader-loop (conn)
   ;; Thread boundary: any failure here (closed socket, bad line) ends the
   ;; connection and reaches the waiters through CLOSE-REASON.
-  (let ((reason (handler-case
-                    (loop for line = (read-line-octets (connection-stream conn))
-                          while line
-                          do (dispatch conn (decode-line line))
-                          finally (return "the Python process closed the connection"))
-                  (error (e) (princ-to-string e)))))
-    (close-wire conn reason)
+  (let* ((reason (handler-case
+                     (loop for line = (read-line-octets (connection-stream conn))
+                           while line
+                           do (dispatch conn (decode-line line))
+                           finally (return "the Python process closed the connection"))
+                   (error (e) (princ-to-string e))))
+         ;; true unless REPL-DISCONNECT (or a failed write) closed it first
+         (peer (nth-value 1 (close-wire conn reason))))
     ;; the stops went with the process
     (dolist (state (bt2:with-lock-held ((wire-lock conn))
                      (copy-list (connection-stops conn))))
-      (leave-stop conn state))))
+      (leave-stop conn state))
+    ;; 0.2.0: the process ended the connection: :CLOSED once (repl-protocol
+    ;; 0.6.0); a client close sends none
+    (when peer
+      (notify-listener conn :closed reason))))
 
 ;;; Replies → values and conditions
 

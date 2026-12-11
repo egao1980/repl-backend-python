@@ -740,3 +740,50 @@
                      (repl-disconnect conn)))
                  (ok (process-protocol:alive-p process)))
             (repl-backend-python::kill-process process)))))))
+
+(defun closed-events (conn)
+  "Install a listener on CONN that records :CLOSED events. → a function
+returning the reasons seen, oldest first."
+  (let ((lock (bt2:make-lock)) (seen '()))
+    (setf (repl-event-listener conn)
+          (lambda (kind data)
+            (when (eq kind :closed)
+              (bt2:with-lock-held (lock) (push data seen)))))
+    (lambda () (bt2:with-lock-held (lock) (reverse seen)))))
+
+(deftest closed-event
+  ;; 0.2.0: the process going away reaches the listener as :CLOSED, once
+  (unless (python-available-p)
+    (skip "no python3 on PATH"))
+  (when (python-available-p)
+    (testing "the helper is killed from outside: one :closed with a reason"
+      (let* ((conn (repl-spawn (make-python-backend :command *python-command*)))
+             (seen (closed-events conn)))
+        (unwind-protect
+             (progn
+               (process-protocol:kill (connection-process conn) :force t :tree t)
+               (ok (wait-until (lambda () (funcall seen)) 10) ":closed within 10 s")
+               (ok (not (repl-connected-p conn)))
+               (ok (signals (repl-eval conn "1") 'repl-connection-error))
+               (sleep 0.2)
+               (ok (= 1 (length (funcall seen))))
+               (ok (stringp (first (funcall seen)))))
+          (repl-disconnect conn :kill t))
+        (ok (= 1 (length (funcall seen))) "disconnect after it adds none")))
+    (testing "the helper exits by itself"
+      (let* ((conn (repl-spawn (make-python-backend :command *python-command*)))
+             (seen (closed-events conn)))
+        (unwind-protect
+             (progn
+               (ok (signals (repl-eval conn (lines "import os" "os._exit(3)"))
+                     'repl-connection-error))
+               (ok (wait-until (lambda () (funcall seen)) 10))
+               (ok (= 1 (length (funcall seen)))))
+          (repl-disconnect conn :kill t))))
+    (testing "a deliberate disconnect sends none"
+      (dolist (kill '(nil t))
+        (let* ((conn (repl-spawn (make-python-backend :command *python-command*)))
+               (seen (closed-events conn)))
+          (repl-disconnect conn :kill kill)
+          (sleep 0.2)
+          (ok (null (funcall seen))))))))
