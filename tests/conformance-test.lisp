@@ -33,7 +33,12 @@
         :arglist '("divmod" "(x, y")
         :completions '("conformance_" "conformance_s")
         :apropos '("conformance_s" "conformance_s")
-        :trace '("conformance_r" "conformance_r()" "conformance_r returned"))
+        :trace '("conformance_r" "conformance_r()" "conformance_r returned")
+        :concurrent
+        (lambda (i)
+          (list (format nil "print('c~D-out')~%~D * 7" i i)
+                (format nil "~D" (* i 7))
+                (format nil "c~D-out" i))))
   "Phrases for a Python session.")
 
 (deftest python-conformance
