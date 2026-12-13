@@ -36,12 +36,12 @@ import inspect
 import io
 import itertools
 import json
+import keyword
 import linecache
 import os
 import platform
 import queue
 import reprlib
-import rlcompleter
 import secrets
 import signal
 import socket
@@ -103,9 +103,500 @@ def error_text(exc):
 
 
 def type_name(cls):
-    module = getattr(cls, "__module__", None)
-    name = getattr(cls, "__qualname__", getattr(cls, "__name__", str(cls)))
+    """CLS's name with its module (none for builtins and __main__), read from
+    the type itself: no metaclass code runs."""
+    try:
+        module = _type_module(cls)
+    except Exception:
+        module = None
+    try:
+        name = _type_qualname(cls)
+    except Exception:
+        name = "?"
+    if type(module) is not str:
+        module = None
     return name if module in (None, "builtins", "__main__") else "%s.%s" % (module, name)
+
+
+# --- static introspection -------------------------------------------------
+#
+# Look-ups (describe, documentation, arglist, completions, apropos,
+# find-definitions) and inspector views read objects of the session without
+# running their code: no __repr__, property, __getattr__, __getattribute__,
+# __dir__, __signature__, __wrapped__ or metaclass hook. They read type
+# dictionaries and instance __dict__s and call only C code of the interpreter.
+# What cannot be read that way is named, never fetched.
+
+_MISSING = object()
+_HEAPTYPE = 1 << 9
+_type_mro = type.__dict__["__mro__"].__get__
+_type_dict = type.__dict__["__dict__"].__get__
+_type_module = type.__dict__["__module__"].__get__
+_type_qualname = type.__dict__["__qualname__"].__get__
+_type_name = type.__dict__["__name__"].__get__
+_type_flags = type.__dict__["__flags__"].__get__
+_exception_args = BaseException.__dict__["args"].__get__
+
+# C descriptors whose __get__ runs no Python code
+_SAFE_DESCRIPTORS = frozenset([
+    types.MemberDescriptorType, types.GetSetDescriptorType, types.MethodDescriptorType,
+    types.WrapperDescriptorType, types.ClassMethodDescriptorType])
+_BUILTIN_CALLABLES = frozenset([
+    types.BuiltinFunctionType, types.MethodDescriptorType, types.WrapperDescriptorType,
+    types.MethodWrapperType, types.ClassMethodDescriptorType])
+# printed with their own repr: it reads no other object
+_ATOMS = frozenset([type(None), bool, int, float, complex, str, bytes, bytearray, range,
+                    type(Ellipsis), type(NotImplemented)])
+_OWN_REPR = frozenset([
+    types.FunctionType, types.BuiltinFunctionType, types.MethodDescriptorType,
+    types.WrapperDescriptorType, types.MethodWrapperType, types.ClassMethodDescriptorType,
+    types.GetSetDescriptorType, types.MemberDescriptorType, types.CodeType, types.FrameType,
+    property])
+_BRIEF_STRING = 200     # characters of one atom
+_BRIEF_ITEMS = 20       # elements of one container
+
+try:
+    import annotationlib
+    _SIGNATURE_OPTIONS = {"follow_wrapped": False,
+                          "annotation_format": annotationlib.Format.STRING}
+except ImportError:     # before 3.14 annotations are values already
+    _SIGNATURE_OPTIONS = {"follow_wrapped": False}
+
+
+class _RunsCode(Exception):
+    """Getting a value would run code of the session. RAW is the descriptor
+    that would run, when there is one."""
+
+    def __init__(self, reason, raw=_MISSING):
+        Exception.__init__(self, reason)
+        self.reason = reason
+        self.raw = raw
+
+
+class _NotFound(AttributeError):
+    """No such attribute in the dictionaries. HOOK: the type has a __getattr__
+    that a look-up does not run."""
+
+    def __init__(self, name, hook):
+        AttributeError.__init__(self, name)
+        self.hook = hook
+
+
+def heap_type_p(cls):
+    """True for a class made by a class statement (Python code), false for C types."""
+    return bool(_type_flags(cls) & _HEAPTYPE)
+
+
+def class_lookup(cls, name):
+    """→ (value, owner) of NAME in the dictionaries of CLS's MRO, or (_MISSING, None)."""
+    for base in _type_mro(cls):
+        namespace = _type_dict(base)
+        if name in namespace:
+            return namespace[name], base
+    return _MISSING, None
+
+
+def instance_dict(obj):
+    """OBJ's own __dict__ when the standard slot holds it, else None."""
+    raw, _ = class_lookup(type(obj), "__dict__")
+    if type(raw) not in (types.GetSetDescriptorType, types.MemberDescriptorType):
+        return None
+    try:
+        found = raw.__get__(obj, type(obj))
+    except Exception:
+        return None
+    return found if type(found) is dict else None
+
+
+def _descriptor_p(raw):
+    return class_lookup(type(raw), "__get__")[0] is not _MISSING
+
+
+def _data_descriptor_p(raw):
+    kind = type(raw)
+    return (class_lookup(kind, "__set__")[0] is not _MISSING
+            or class_lookup(kind, "__delete__")[0] is not _MISSING)
+
+
+def _bind(raw, instance, owner):
+    """What attribute access makes of RAW, found in OWNER's dictionaries, for
+    INSTANCE (None: OWNER itself). Raises _RunsCode for a descriptor of Python code."""
+    kind = type(raw)
+    if kind is types.FunctionType:
+        return raw if instance is None else types.MethodType(raw, instance)
+    if kind is staticmethod:
+        return raw.__func__
+    if kind is classmethod:
+        return types.MethodType(raw.__func__, owner)
+    if kind in _SAFE_DESCRIPTORS:
+        name = getattr(raw, "__name__", None)
+        if kind is types.GetSetDescriptorType and name == "__annotations__" \
+                and "annotation_format" in _SIGNATURE_OPTIONS:
+            raise _RunsCode("annotations, evaluated on access", raw)
+        if (kind is types.GetSetDescriptorType and name == "__doc__"
+                and issubclass(type(instance), type) and heap_type_p(instance)
+                and _descriptor_p(_type_dict(instance).get("__doc__"))):
+            raise _RunsCode("a __doc__ descriptor", raw)
+        return raw.__get__(instance, owner)
+    if not _descriptor_p(raw):
+        return raw
+    if kind is property and instance is None:
+        return raw
+    raise _RunsCode("a property" if kind is property
+                    else "a %s descriptor" % type_name(kind), raw)
+
+
+def static_attr(obj, name):
+    """getattr(OBJ, NAME) without running code of the session. Raises
+    _NotFound, or _RunsCode when getting the value would run code."""
+    meta = type(obj)
+    raw, _ = class_lookup(meta, name)
+    if raw is not _MISSING and _data_descriptor_p(raw):
+        return _bind(raw, obj, meta)
+    if issubclass(meta, type):
+        found, _ = class_lookup(obj, name)
+        if found is not _MISSING:
+            return _bind(found, None, obj)
+    else:
+        namespace = instance_dict(obj)
+        if namespace is not None and name in namespace:
+            return namespace[name]
+        if (raw is _MISSING and issubclass(meta, types.ModuleType)
+                and namespace is not None and "__getattr__" in namespace):
+            raise _NotFound(name, "the module's __getattr__")
+    if raw is not _MISSING:
+        return _bind(raw, obj, meta)
+    hook, owner = class_lookup(meta, "__getattr__")
+    raise _NotFound(name, "%s.__getattr__" % type_name(owner) if hook is not _MISSING else None)
+
+
+def static_names(obj, meta=False):
+    """Attribute names of OBJ from the dictionaries (what dir() would list,
+    without __dir__). META: a class also lists its metaclass's names."""
+    names = set()
+    namespace = instance_dict(obj)
+    if namespace is not None:
+        names.update(key for key in namespace if type(key) is str)
+    if issubclass(type(obj), type):
+        for base in _type_mro(obj):
+            names.update(key for key in _type_dict(base) if type(key) is str)
+        if not meta:
+            return names
+    for base in _type_mro(type(obj)):
+        names.update(key for key in _type_dict(base) if type(key) is str)
+    return names
+
+
+def _cut(text):
+    if len(text) <= _BRIEF_STRING:
+        return text
+    half = _BRIEF_STRING // 2
+    return text[:half - 2] + "..." + text[-(half - 1):]
+
+
+def _opaque(obj):
+    kind = type(obj)
+    _, owner = class_lookup(kind, "__repr__")
+    note = "" if owner is object else " (repr not run)"
+    return "<%s object at %#x%s>" % (type_name(kind), id(obj), note)
+
+
+def brief(obj, level=4):
+    """A bounded repr that runs no code of the session: builtin values and
+    containers as repr prints them, other objects as <Type object at 0x..>."""
+    kind = type(obj)
+    if kind in _ATOMS or kind in _OWN_REPR:
+        try:
+            return _cut(repr(obj))
+        except ValueError:          # an int with too many digits
+            return "<int of %d bits>" % obj.bit_length()
+    if kind in (list, tuple, set, frozenset, dict, collections.deque):
+        if level <= 0:
+            return "..."
+        if kind is dict:
+            shown = ["%s: %s" % (brief(key, level - 1), brief(item, level - 1))
+                     for key, item in itertools.islice(obj.items(), _BRIEF_ITEMS)]
+        else:
+            shown = [brief(item, level - 1) for item in itertools.islice(obj, _BRIEF_ITEMS)]
+        if len(obj) > _BRIEF_ITEMS:
+            shown.append("...")
+        body = ", ".join(shown)
+        if kind is list:
+            return "[%s]" % body
+        if kind is tuple:
+            return "(%s,)" % body if len(obj) == 1 else "(%s)" % body
+        if kind is dict:
+            return "{%s}" % body
+        if kind is collections.deque:
+            return "deque([%s])" % body
+        if not obj:
+            return "%s()" % kind.__name__
+        return "{%s}" % body if kind is set else "frozenset({%s})" % body
+    if issubclass(kind, type):
+        return "<class '%s'>" % type_name(obj)
+    if issubclass(kind, types.ModuleType):
+        namespace = instance_dict(obj) or {}
+        name, path = namespace.get("__name__"), namespace.get("__file__")
+        name = name if type(name) is str else "?"
+        return ("<module %r from %r>" % (name, path) if type(path) is str
+                else "<module %r>" % name)
+    if kind is types.MethodType:
+        func = obj.__func__
+        name = func.__qualname__ if type(func) is types.FunctionType else brief(func, level - 1)
+        return "<bound method %s of %s>" % (name, brief(obj.__self__, level - 1))
+    if issubclass(kind, BaseException) and class_lookup(kind, "__repr__")[1] is BaseException:
+        args = _exception_args(obj)
+        shown = [brief(arg, level - 1) for arg in args] if type(args) is tuple else ["..."]
+        return "%s(%s)" % (_type_name(kind), ", ".join(shown))
+    return _opaque(obj)
+
+
+def static_doc(obj):
+    """OBJ's docstring, cleaned as inspect.getdoc does, read from dictionaries."""
+    kind = type(obj)
+    if kind is types.MethodType:
+        obj = obj.__func__
+        kind = type(obj)
+    if kind in (staticmethod, classmethod):
+        obj = obj.__func__
+        kind = type(obj)
+    doc = None
+    if kind is property or kind is types.FunctionType or kind in _BUILTIN_CALLABLES:
+        doc = obj.__doc__
+    elif issubclass(kind, types.ModuleType):
+        doc = (instance_dict(obj) or {}).get("__doc__")
+    elif issubclass(kind, type):
+        for base in _type_mro(obj):
+            if base is object and obj is not object:
+                continue
+            doc = _type_dict(base).get("__doc__")
+            if type(doc) is str:
+                break
+    else:
+        doc = (instance_dict(obj) or {}).get("__doc__", _MISSING)
+        if doc is _MISSING:
+            doc, _ = class_lookup(kind, "__doc__")
+    return inspect.cleandoc(doc) if type(doc) is str else None
+
+
+class _Shown:
+    """Stands for a value in a Signature: its repr is the text given."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text):
+        self.text = text
+
+    def __repr__(self):
+        return self.text
+
+
+def _annotation_text(value):
+    if type(value) is str:
+        return value
+    if issubclass(type(value), type):
+        return type_name(value)
+    return brief(value, 2)
+
+
+def _signature_text(signature, drop_first=False):
+    params = list(signature.parameters.values())
+    if drop_first and params and params[0].kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                                    inspect.Parameter.POSITIONAL_OR_KEYWORD):
+        params = params[1:]
+    shown = []
+    for param in params:
+        changes = {}
+        if param.default is not param.empty:
+            changes["default"] = _Shown(brief(param.default, 2))
+        if param.annotation is not param.empty:
+            changes["annotation"] = _Shown(_annotation_text(param.annotation))
+        shown.append(param.replace(**changes))
+    returns = signature.return_annotation
+    if returns is not signature.empty:
+        returns = _Shown(_annotation_text(returns))
+    return str(signature.replace(parameters=shown, return_annotation=returns))
+
+
+def _plain_signature(obj, drop_first=False):
+    try:
+        return _signature_text(inspect.signature(obj, **_SIGNATURE_OPTIONS), drop_first)
+    except (ValueError, TypeError):
+        return None
+
+
+def _function_signature(func, drop_first):
+    """Signature of a Python function, through __wrapped__ when that is a
+    function too. None when the function carries something to call."""
+    for _ in range(100):
+        namespace = func.__dict__
+        if ("_partialmethod" in namespace or "__partialmethod__" in namespace
+                or type(namespace.get("__signature__")) not in (type(None), inspect.Signature)):
+            return None
+        wrapped = namespace.get("__wrapped__")
+        if type(wrapped) is not types.FunctionType:
+            break
+        func = wrapped
+    return _plain_signature(func, drop_first)
+
+
+def _class_signature(cls):
+    call, owner = class_lookup(type(cls), "__call__")
+    if owner is not type and owner is not None and heap_type_p(owner):
+        return _function_signature(call, True) if type(call) is types.FunctionType else None
+    if not heap_type_p(cls):
+        return _plain_signature(cls)
+    for base in _type_mro(cls):
+        namespace = _type_dict(base)
+        init, new = namespace.get("__init__", _MISSING), namespace.get("__new__", _MISSING)
+        if init is _MISSING and new is _MISSING:
+            continue
+        if type(init) is types.FunctionType:
+            return _function_signature(init, True)
+        if type(new) is staticmethod and type(new.__func__) is types.FunctionType:
+            return _function_signature(new.__func__, True)
+        if heap_type_p(base):
+            return None
+        return "()" if base is object else _plain_signature(base)
+    return None
+
+
+def static_signature(obj):
+    """Text of OBJ's signature, or None. Functions, builtins, classes and
+    callable instances, read without running code of the session."""
+    kind = type(obj)
+    drop = False
+    if kind is types.MethodType:
+        func = obj.__func__
+        if type(func) is not types.FunctionType:
+            return None
+        obj, kind, drop = func, types.FunctionType, True
+    if kind is types.FunctionType:
+        return _function_signature(obj, drop)
+    if kind in _BUILTIN_CALLABLES:
+        bound = getattr(obj, "__self__", None) if kind in (
+            types.BuiltinFunctionType, types.MethodWrapperType) else None
+        if bound is not None and heap_type_p(type(bound)):
+            return None             # inspect would ask the instance about itself
+        return _plain_signature(obj)
+    if issubclass(kind, type):
+        return _class_signature(obj)
+    if heap_type_p(kind):
+        call, _ = class_lookup(kind, "__call__")
+        if type(call) is types.FunctionType:
+            return _function_signature(call, True)
+    return None
+
+
+def _unwrap(func):
+    for _ in range(100):
+        wrapped = func.__dict__.get("__wrapped__")
+        if type(wrapped) is not types.FunctionType:
+            break
+        func = wrapped
+    return func
+
+
+def _class_line(filename, qualname):
+    """Line of class QUALNAME's statement in FILENAME's source (first decorator)."""
+    try:
+        tree = ast.parse("".join(linecache.getlines(filename)))
+    except (SyntaxError, ValueError):
+        return None
+    found = []
+
+    def walk(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                name = prefix + child.name
+                if name == qualname:
+                    found.append(child)
+                walk(child, name + ".")
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(child, prefix + child.name + ".<locals>.")
+            else:
+                walk(child, prefix)
+
+    walk(tree, "")
+    if not found:
+        return None
+    node = found[-1]
+    return min([node.lineno] + [d.lineno for d in node.decorator_list])
+
+
+def _class_location(cls):
+    if not heap_type_p(cls):
+        return None
+    namespace = _type_dict(cls)
+    filename = None
+    for value in list(namespace.values()):
+        if type(value) in (staticmethod, classmethod):
+            value = value.__func__
+        elif type(value) is property:
+            value = value.fget
+        if type(value) is types.FunctionType:
+            filename = _unwrap(value).__code__.co_filename
+            break
+    if filename is None:
+        try:
+            module = sys.modules.get(_type_module(cls))
+        except Exception:
+            module = None
+        path = (instance_dict(module) or {}).get("__file__") if module is not None else None
+        filename = path if type(path) is str else None
+    if filename is None:
+        return None
+    line = namespace.get("__firstlineno__")
+    if type(line) is not int:
+        line = _class_line(filename, _type_qualname(cls))
+    return filename, max(1, line or 1)
+
+
+def static_location(obj):
+    """→ (file, line) of OBJ's definition, or None; a non-callable value gives
+    its class's."""
+    kind = type(obj)
+    if kind is property:
+        obj = obj.fget
+        kind = type(obj)
+    if kind is types.MethodType:
+        obj = obj.__func__
+        kind = type(obj)
+    if kind in (staticmethod, classmethod):
+        obj = obj.__func__
+        kind = type(obj)
+    if kind is types.FunctionType:
+        code = _unwrap(obj).__code__
+        return code.co_filename, max(1, code.co_firstlineno)
+    if issubclass(kind, types.ModuleType):
+        path = (instance_dict(obj) or {}).get("__file__")
+        return (path, 1) if type(path) is str else None
+    if kind in _BUILTIN_CALLABLES or obj is None:
+        return None
+    return _class_location(obj if issubclass(kind, type) else kind)
+
+
+def static_kind(obj):
+    kind = type(obj)
+    if issubclass(kind, types.ModuleType):
+        return "module"
+    if issubclass(kind, type):
+        return "class"
+    func = obj.__func__ if kind is types.MethodType else obj
+    if type(func) is types.FunctionType:
+        flags = func.__code__.co_flags
+        if flags & inspect.CO_COROUTINE:
+            return "coroutine function"
+        if flags & inspect.CO_GENERATOR:
+            return "generator function"
+        return "method" if kind is types.MethodType else "function"
+    if kind is types.BuiltinFunctionType:
+        return "built-in function"
+    if kind is types.MethodType:
+        return "method"
+    if callable(obj):
+        return "callable %s" % type_name(kind)
+    return "instance of %s" % type_name(kind)
 
 
 class _Abort(BaseException):
@@ -1070,6 +1561,7 @@ class Server:
     # --- inspector --------------------------------------------------------
 
     def view(self, obj):
+        """The inspector's page for OBJ, read without running its code."""
         parts, values = [], []
 
         def text(string):
@@ -1077,44 +1569,55 @@ class Server:
 
         def value(item):
             values.append(item)
-            parts.append({"kind": "value", "text": short(item), "index": len(values) - 1})
+            parts.append({"kind": "value", "text": brief(item), "index": len(values) - 1})
 
+        kind = type(obj)
         text("Type: ")
-        value(type(obj))
+        value(kind)
         text("\n")
-        if isinstance(obj, dict):
-            text("Items (%d):\n" % len(obj))
-            for key, item in itertools.islice(obj.items(), PART_CAP):
+        if issubclass(kind, dict):
+            count = dict.__len__(obj)
+            text("Items (%d):\n" % count)
+            for key, item in itertools.islice(dict.items(obj), PART_CAP):
                 text("  ")
                 value(key)
                 text(": ")
                 value(item)
                 text("\n")
-            if len(obj) > PART_CAP:
-                text("  ... %d more\n" % (len(obj) - PART_CAP))
-        elif isinstance(obj, (list, tuple, set, frozenset, collections.deque)):
-            text("Elements (%d):\n" % len(obj))
-            for i, item in enumerate(itertools.islice(obj, PART_CAP)):
-                text("  %d: " % i)
-                value(item)
-                text("\n")
-            if len(obj) > PART_CAP:
-                text("  ... %d more\n" % (len(obj) - PART_CAP))
-        elif isinstance(obj, (str, bytes, bytearray)):
-            text("Length: %d\n" % len(obj))
-        try:
-            names = [name for name in dir(obj) if not name.startswith("__")]
-        except Exception:
-            names = []
+            if count > PART_CAP:
+                text("  ... %d more\n" % (count - PART_CAP))
+        else:
+            base = next((b for b in (list, tuple, set, frozenset, collections.deque)
+                         if issubclass(kind, b)), None)
+            if base is not None:
+                count = base.__len__(obj)
+                text("Elements (%d):\n" % count)
+                for i, item in enumerate(itertools.islice(base.__iter__(obj), PART_CAP)):
+                    text("  %d: " % i)
+                    value(item)
+                    text("\n")
+                if count > PART_CAP:
+                    text("  ... %d more\n" % (count - PART_CAP))
+            else:
+                base = next((b for b in (str, bytes, bytearray) if issubclass(kind, b)), None)
+                if base is not None:
+                    text("Length: %d\n" % base.__len__(obj))
         hidden = (types.BuiltinFunctionType, types.MethodWrapperType,
                   types.MethodDescriptorType, types.WrapperDescriptorType)
         shown = 0
-        for name in names:
+        for name in sorted(name for name in static_names(obj) if not name.startswith("__")):
+            note = None
             try:
-                item = getattr(obj, name)
+                item = static_attr(obj, name)
+            except _RunsCode as exc:
+                if exc.raw is _MISSING:
+                    continue
+                item, note = exc.raw, exc.reason
+            except AttributeError:
+                continue
             except Exception as exc:
                 item = exc
-            if isinstance(item, hidden):
+            if type(item) in hidden:
                 continue
             if shown == 0:
                 text("Attributes:\n")
@@ -1124,9 +1627,9 @@ class Server:
             shown += 1
             text("  %s = " % name)
             value(item)
-            text("\n")
+            text("  (%s, not run)\n" % note if note else "\n")
         self.parts = values
-        return {"title": "%s: %s" % (type_name(type(obj)), short(obj)),
+        return {"title": "%s: %s" % (type_name(kind), brief(obj)),
                 "id": self.position, "parts": parts}
 
     def inspect(self, obj):
@@ -1188,10 +1691,15 @@ class Server:
         raise _Fail("remote", "nothing to inspect at this stop")
 
     # --- look-up ----------------------------------------------------------
+    #
+    # Look-ups read objects statically (see "static introspection"): they
+    # never run a property, __getattr__, __repr__ or other code of the session.
 
     def resolve(self, name, context):
-        """→ (object, owner, attribute) for dotted NAME in CONTEXT's namespace,
-        the builtins, or the loaded modules. CONTEXT must be loaded already."""
+        """→ (object, owner, attribute, runs) for dotted NAME in CONTEXT's
+        namespace, the builtins, or the loaded modules. CONTEXT must be loaded
+        already. RUNS is None, or why the last name's value was not fetched
+        (a property...): OBJECT is then the descriptor itself."""
         namespace = self.loaded_namespace(context)
         parts = name.strip().split(".")
         if not all(part.isidentifier() for part in parts):
@@ -1199,8 +1707,8 @@ class Server:
         head = parts[0]
         if head in namespace:
             obj, rest, owner = namespace[head], parts[1:], namespace
-        elif hasattr(builtins, head):
-            obj, rest, owner = getattr(builtins, head), parts[1:], builtins
+        elif head in builtins.__dict__:
+            obj, rest, owner = builtins.__dict__[head], parts[1:], builtins
         else:
             for count in range(len(parts), 0, -1):
                 module = sys.modules.get(".".join(parts[:count]))
@@ -1209,105 +1717,105 @@ class Server:
                     break
             else:
                 raise _Fail("remote", "name %r is not defined in %s" % (head, context or "__main__"))
-        for attribute in rest:
+        runs = None
+        done = len(parts) - len(rest)
+        for i, attribute in enumerate(rest):
+            path = ".".join(parts[:done + i])
             owner = obj
-            obj = getattr(obj, attribute)
-        return obj, owner, parts[-1]
+            try:
+                obj = static_attr(obj, attribute)
+            except _RunsCode as exc:
+                if exc.raw is _MISSING or i < len(rest) - 1:
+                    raise _Fail("remote", "getting %s.%s runs code (%s); a look-up does not run it, "
+                                "use eval" % (path, attribute, exc.reason))
+                obj, runs = exc.raw, exc.reason
+            except _NotFound as exc:
+                raise _Fail("remote", "%s has no attribute %s%s" % (
+                    path, attribute,
+                    "; %s is not run in a look-up, use eval" % exc.hook if exc.hook else ""))
+        return obj, owner, parts[-1], runs
 
     @staticmethod
     def signature(obj):
-        try:
-            return str(inspect.signature(obj))
-        except (ValueError, TypeError):
-            return None
+        return static_signature(obj)
 
     @staticmethod
     def kind(obj):
-        if inspect.ismodule(obj):
-            return "module"
-        if inspect.isclass(obj):
-            return "class"
-        if inspect.iscoroutinefunction(obj):
-            return "coroutine function"
-        if inspect.isgeneratorfunction(obj):
-            return "generator function"
-        if inspect.isbuiltin(obj):
-            return "built-in function"
-        if inspect.ismethod(obj):
-            return "method"
-        if inspect.isfunction(obj):
-            return "function"
-        if callable(obj):
-            return "callable %s" % type_name(type(obj))
-        return "instance of %s" % type_name(type(obj))
+        return static_kind(obj)
 
     def location(self, obj):
         """→ (file, line) of OBJ's definition, or None."""
-        if isinstance(obj, property):
-            obj = obj.fget
-        try:
-            obj = inspect.unwrap(obj)
-        except ValueError:
-            pass
-        if not (inspect.ismodule(obj) or inspect.isclass(obj) or inspect.isroutine(obj)
-                or inspect.iscode(obj) or inspect.isframe(obj)):
-            obj = type(obj)
-        try:
-            filename = inspect.getsourcefile(obj) or inspect.getfile(obj)
-        except (TypeError, OSError):
-            return None
-        try:
-            line = 1 if inspect.ismodule(obj) else inspect.getsourcelines(obj)[1]
-        except (TypeError, OSError):
-            code = getattr(obj, "__code__", None)
-            line = code.co_firstlineno if code is not None else 1
-        return filename, max(1, line)
+        return static_location(obj)
+
+    @staticmethod
+    def not_run(name, obj, runs):
+        return "%s: %s, getting it runs code (value not shown)" % (name, runs)
 
     def op_describe(self, request):
         name = request["name"]
-        obj, _, _ = self.resolve(name, request.get("context"))
-        lines = ["%s: %s" % (name, self.kind(obj))]
-        signature = self.signature(obj) if callable(obj) else None
-        if signature:
-            lines.append("  %s%s" % (name.split(".")[-1], signature))
-        doc = inspect.getdoc(obj) if (callable(obj) or inspect.ismodule(obj)) else None
+        obj, _, _, runs = self.resolve(name, request.get("context"))
+        if runs:
+            lines = [self.not_run(name, obj, runs)]
+            show_doc = show_where = True
+        else:
+            lines = ["%s: %s" % (name, self.kind(obj))]
+            show_doc = show_where = callable(obj) or issubclass(type(obj), types.ModuleType)
+            signature = self.signature(obj) if callable(obj) else None
+            if signature:
+                lines.append("  %s%s" % (name.split(".")[-1], signature))
+        doc = static_doc(obj) if show_doc else None
         if doc:
             lines.append("  %s" % doc.strip().splitlines()[0])
-        lines.append("  value: %s" % short(obj))
-        where = self.location(obj) if (callable(obj) or inspect.ismodule(obj)) else None
+        if not runs:
+            lines.append("  value: %s" % brief(obj))
+        where = self.location(obj) if show_where else None
         if where:
             lines.append("  defined at %s:%d" % where)
         return "\n".join(lines)
 
     def op_documentation(self, request):
-        obj, _, _ = self.resolve(request["name"], request.get("context"))
-        return inspect.getdoc(obj)
+        obj, _, _, _ = self.resolve(request["name"], request.get("context"))
+        return static_doc(obj)
 
     def op_arglist(self, request):
-        obj, _, _ = self.resolve(request["name"], request.get("context"))
+        name = request["name"]
+        obj, _, _, runs = self.resolve(name, request.get("context"))
+        if runs:
+            raise _Fail("remote", "getting %s runs code (%s); a look-up does not run it, "
+                        "use eval" % (name, runs))
         signature = self.signature(obj)
-        if signature is None:       # some builtins: the doc's first line has it
-            doc = (getattr(obj, "__doc__", None) or "").strip().splitlines()
+        kind = type(obj)
+        if signature is None and (kind in _BUILTIN_CALLABLES
+                                  or (issubclass(kind, type) and not heap_type_p(obj))):
+            # some builtins: the doc's first line has it
+            doc = (static_doc(obj) or "").strip().splitlines()
             if doc and "(" in doc[0]:
                 signature = doc[0][doc[0].index("("):]
         return signature
 
     def op_completions(self, request):
-        completer = rlcompleter.Completer(self.loaded_namespace(request.get("context")))
+        context = request.get("context")
+        namespace = self.loaded_namespace(context)
+        prefix = request.get("prefix", "")
         found = []
-        for state in range(1000):
+        if "." in prefix:
+            head, _, start = prefix.rpartition(".")
             try:
-                match = completer.complete(request.get("prefix", ""), state)
-            except Exception:
-                break
-            if match is None:
-                break
-            match = match.rstrip()  # rlcompleter decorates callables and keywords
-            for tail in ("()", "(", ":"):
-                if match.endswith(tail):
-                    match = match[:-len(tail)]
-            if match and match not in found:
-                found.append(match)
+                obj, _, _, runs = self.resolve(head, context)
+            except _Fail:
+                return []
+            if runs:
+                return []
+            for name in sorted(static_names(obj, meta=True)):
+                if not name.startswith(start):
+                    continue
+                if (not start and name.startswith("_")) or (start == "_" and name.startswith("__")):
+                    continue        # as rlcompleter: private names when asked for
+                found.append("%s.%s" % (head, name))
+            return found
+        for name in itertools.chain(keyword.kwlist, list(namespace), list(builtins.__dict__)):
+            if type(name) is str and name.startswith(prefix) and name not in found:
+                found.append(name)
         return found
 
     def op_apropos(self, request):
@@ -1317,14 +1825,16 @@ class Server:
 
         def scan(prefix, names):
             for name in names:
-                if (isinstance(name, str) and pattern in name.lower()
+                if (type(name) is str and pattern in name.lower()
                         and not (public and name.startswith("_"))):
                     found.append(prefix + name)
 
         scan("", list(self.loaded_namespace(request.get("context"))))
-        scan("", dir(builtins))
-        for module_name, module in sorted(list(sys.modules.items())):
-            names = getattr(module, "__dict__", None)
+        scan("", list(builtins.__dict__))
+        for module_name, module in sorted(list(sys.modules.items()), key=lambda pair: str(pair[0])):
+            if type(module_name) is not str:
+                continue
+            names = instance_dict(module)
             if module is self.namespace_main or module_name == "repl_server" or names is None:
                 continue
             if public and any(part.startswith("_") for part in module_name.split(".")):
@@ -1335,12 +1845,13 @@ class Server:
 
     def op_find_definitions(self, request):
         name = request["name"]
-        obj, _, _ = self.resolve(name, request.get("context"))
+        obj, _, _, runs = self.resolve(name, request.get("context"))
         where = self.location(obj)
         if where is None:
             return []
         filename, line = where
-        return [{"name": "%s %s" % (self.kind(obj), name), "file": filename, "line": line,
+        what = runs or self.kind(obj)
+        return [{"name": "%s %s" % (what, name), "file": filename, "line": line,
                  "snippet": linecache.getline(filename, line).rstrip("\n")}]
 
     def op_threads(self, request):
@@ -1404,12 +1915,12 @@ class Server:
             return self.traced_names()
         if (context, spec) in self.traced:
             self.untrace((context, spec))
-        obj, owner, attribute = self.resolve(spec, context)
-        if owner is None or inspect.isclass(obj) or not callable(obj):
+        obj, owner, attribute, runs = self.resolve(spec, context)
+        if owner is None or runs or issubclass(type(obj), type) or not callable(obj):
             raise _Fail("remote", "%s is not a function" % spec)
-        if isinstance(owner, dict):
+        if type(owner) is dict:
             raw = owner[attribute]
-        elif inspect.isclass(owner) or inspect.ismodule(owner):
+        elif issubclass(type(owner), (type, types.ModuleType)):
             raw = inspect.getattr_static(owner, attribute)
         else:
             raw = obj               # an instance: wrap its bound method

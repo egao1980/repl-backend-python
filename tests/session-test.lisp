@@ -578,6 +578,156 @@
         (testing "repl-eval still imports its context"
           (ok (equal (value (repl-eval conn "__name__" :context "colorsys")) "'colorsys'")))))))
 
+;;; 0.3.0: look-ups and the inspector never run code of session objects:
+;;; no __repr__, property, __getattr__, __getattribute__, __dir__,
+;;; __signature__, __wrapped__ or metaclass hook. Every hook below writes to
+;;; a marker file; the file must stay absent after each call.
+(deftest look-up-runs-no-object-code
+  (with-session (conn)
+    (with-temporary-directory (dir)
+      (let ((marker (uiop:merge-pathnames* "hits.txt" dir))
+            (python-dir (substitute #\/ #\\ (uiop:native-namestring dir))))
+        (repl-eval conn (lines "import functools, os"
+                               (format nil "MARK = os.path.join(r'~A', 'hits.txt')" python-dir)
+                               "def _hit(what):"
+                               "    with open(MARK, 'a') as out:"
+                               "        out.write(what + '\\n')"
+                               "class P:"
+                               "    \"\"\"A P.\"\"\""
+                               "    @property"
+                               "    def boom(self):"
+                               "        \"\"\"Boom doc.\"\"\""
+                               "        _hit('property'); return 1"
+                               "    def method(self, a, b=2):"
+                               "        \"\"\"Method doc.\"\"\""
+                               "        return a"
+                               "    def __getattr__(self, n):"
+                               "        _hit('getattr ' + n); raise AttributeError(n)"
+                               "    def __dir__(self):"
+                               "        _hit('dir'); return ['boom', 'x']"
+                               "    def __repr__(self):"
+                               "        _hit('repr'); return 'P!'"
+                               "class S:"
+                               "    @property"
+                               "    def __signature__(self):"
+                               "        _hit('signature'); raise AttributeError"
+                               "    def __call__(self, q):"
+                               "        pass"
+                               "class Meta(type):"
+                               "    def __getattr__(cls, n):"
+                               "        _hit('meta getattr ' + n); raise AttributeError(n)"
+                               "    def __repr__(cls):"
+                               "        _hit('meta repr'); return 'M!'"
+                               "class M(metaclass=Meta):"
+                               "    def __init__(self, k):"
+                               "        pass"
+                               "class Loud:"
+                               "    def __getattribute__(self, n):"
+                               "        _hit('getattribute ' + n); return object.__getattribute__(self, n)"
+                               "    @property"
+                               "    def __class__(self):"
+                               "        _hit('__class__'); return Loud"
+                               "class Shy(list):"
+                               "    def __iter__(self):"
+                               "        _hit('iter'); return iter([])"
+                               "    def __len__(self):"
+                               "        _hit('len'); return 0"
+                               "def makes():"
+                               "    _hit('call'); return P()"
+                               "def takes(x=P(), *, y: P() = 1):"
+                               "    pass"
+                               "def wrapped():"
+                               "    pass"
+                               "p = P(); s = S(); loud = Loud(); shy = Shy([P()])"
+                               "wrapped.__wrapped__ = p"
+                               "held = [P(), {'k': P(), P: (p, s)}, makes]"))
+        (labels ((hits ()
+                   (when (probe-file marker)
+                     (prog1 (uiop:read-file-string marker)
+                       (delete-file marker))))
+                 (quiet (what thunk &key may-refuse)
+                   "Run THUNK; → its value. No hook may run; only MAY-REFUSE calls may
+signal repl-remote-error."
+                   (let* ((refusal nil)
+                          (value (handler-case (funcall thunk)
+                                   (repl-remote-error (c) (setf refusal c) nil)))
+                          (ran (hits)))
+                     (ok (null ran) (format nil "~A ran no object code~@[: ~A~]" what ran))
+                     (if may-refuse
+                         (ok (or (null refusal) (plusp (length (princ-to-string refusal))))
+                             (format nil "~A answers or says why not" what))
+                         (ok (null refusal) (format nil "~A answers~@[: ~A~]" what refusal)))
+                     value)))
+          (ok (null (hits)) "defining the classes hit nothing")
+          (testing "describe"
+            (let ((text (quiet "describe p" (lambda () (repl-describe conn "p")))))
+              (ok (search "P" text))
+              (ok (search "P object" text)))
+            (let ((text (quiet "describe p.boom" (lambda () (repl-describe conn "p.boom")))))
+              (ok (search "property" text))
+              (ok (search "Boom doc." text)))
+            (ok (search "(a, b=2)" (quiet "describe p.method" (lambda () (repl-describe conn "p.method")))))
+            (quiet "describe p.zzz" (lambda () (repl-describe conn "p.zzz")) :may-refuse t)
+            (quiet "describe p.boom.real" (lambda () (repl-describe conn "p.boom.real")) :may-refuse t)
+            (dolist (name '("s" "held" "takes" "loud" "M" "wrapped" "shy" "makes"))
+              (quiet (format nil "describe ~A" name) (lambda () (repl-describe conn name)))))
+          (testing "documentation"
+            (ok (equal (quiet "documentation p.boom" (lambda () (repl-documentation conn "p.boom")))
+                       "Boom doc."))
+            (ok (equal (quiet "documentation p.method" (lambda () (repl-documentation conn "p.method")))
+                       "Method doc."))
+            (ok (equal (quiet "documentation p" (lambda () (repl-documentation conn "p"))) "A P."))
+            (dolist (name '("s" "loud" "M" "shy"))
+              (quiet (format nil "documentation ~A" name) (lambda () (repl-documentation conn name)))))
+          (testing "arglist"
+            (ok (equal (quiet "arglist s" (lambda () (repl-arglist conn "s"))) "(q)"))
+            (ok (equal (quiet "arglist p.method" (lambda () (repl-arglist conn "p.method"))) "(a, b=2)"))
+            (ok (equal (quiet "arglist M" (lambda () (repl-arglist conn "M"))) "(k)"))
+            (let ((text (quiet "arglist takes" (lambda () (repl-arglist conn "takes")))))
+              (ok (search "x=" text))
+              (ok (search "y" text)))
+            (quiet "arglist p.zzz" (lambda () (repl-arglist conn "p.zzz")) :may-refuse t)
+            (quiet "arglist p.boom" (lambda () (repl-arglist conn "p.boom")) :may-refuse t)
+            (dolist (name '("p" "loud" "wrapped" "shy"))
+              (quiet (format nil "arglist ~A" name) (lambda () (repl-arglist conn name)))))
+          (testing "completions"
+            (ok (member "p.boom" (quiet "complete p.b" (lambda () (repl-completions conn "p.b")))
+                        :test #'equal))
+            (ok (member "p.method" (quiet "complete p." (lambda () (repl-completions conn "p.")))
+                        :test #'equal))
+            (ok (member "M.mro" (quiet "complete M.m" (lambda () (repl-completions conn "M.m")))
+                        :test #'equal))
+            (dolist (prefix '("s." "loud." "loud._" "held." "p.boom." "makes()." "shy." "p.zzz."))
+              (quiet (format nil "complete ~A" prefix) (lambda () (repl-completions conn prefix)))))
+          (testing "apropos"
+            (ok (member "takes" (quiet "apropos" (lambda () (repl-apropos conn "take"))) :test #'equal)))
+          (testing "find-definitions"
+            (let ((found (quiet "find-definitions p.boom"
+                                (lambda () (repl-find-definitions conn "p.boom")))))
+              (ok (and found (= 8 (source-location-line (xref-entry-location (first found)))))
+                  "at the property's definition"))
+            (dolist (name '("p" "s" "wrapped" "loud" "M" "shy" "p.method"))
+              (quiet (format nil "find-definitions ~A" name)
+                     (lambda () (repl-find-definitions conn name)))))
+          (testing "inspector views and parts"
+            (dolist (name '("p" "s" "loud" "M" "held" "shy"))
+              (let ((view (quiet (format nil "inspect ~A" name) (lambda () (repl-inspect conn name)))))
+                (ok view)
+                (when view
+                  (dolist (part (inspector-view-parts view))
+                    (when (eq (inspector-part-kind part) :value)
+                      (quiet (format nil "inspect part ~A of ~A" (inspector-part-text part) name)
+                             (lambda () (repl-inspect-part conn (inspector-part-index part))))
+                      (quiet "inspector pop" (lambda () (repl-inspector-pop conn))))))))
+            (let* ((view (repl-inspect conn "p"))
+                   (text (format nil "~{~A~}" (mapcar #'inspector-part-text (inspector-view-parts view)))))
+              (ok (search "boom" text) "the property is listed")
+              (ok (search "method" text))
+              (ok (null (hits)))))
+          (testing "normal evaluation still runs the hooks"
+            (ok (equal (value (repl-eval conn "p")) "P!"))
+            (ok (search "repr" (or (hits) "")))))))))
+
 (deftest tracing
   (with-session (conn)
     (repl-eval conn (lines "def add(a, b=1):" "    return a + b"
