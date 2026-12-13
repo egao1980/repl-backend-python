@@ -1,9 +1,9 @@
 (defsystem "repl-backend-python"
-  :version "0.3.0"
+  :version "0.4.0"
   :description "Python backend for repl-protocol: a live Python process as a session (eval, debugger, inspector, look-up, trace)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "repl-protocol" "0.6.0")
+  :depends-on ((:version "repl-protocol" "0.11.0")
                (:version "process-protocol" "0.4.0")
                "json-protocol"
                "json-backend-jzon"

@@ -36,6 +36,11 @@
              :documentation "Where a spawned helper's own stdout and stderr go."))
   (:documentation "A session with one Python process."))
 
+(defmethod repl-concurrent-p ((conn python-connection))
+  ;; replies come by id; the helper runs one request at a time and answers
+  ;; threads and info while one runs (repl-protocol#60)
+  t)
+
 (defmethod print-object ((conn python-connection) stream)
   (print-unreadable-object (conn stream :type t)
     (format stream "~A:~A~:[~; closed~]" (connection-host conn) (connection-port conn)

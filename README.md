@@ -72,6 +72,7 @@ Missing on purpose: `:restarts` (Python has none of its own), `:restart-frame`, 
 - **`exit()`** in an evaluation is a stop like any other exception. The session ends with `repl-disconnect`.
 - **Output.** `sys.stdout` and `sys.stderr` writes of an evaluation come back in its result. Writes to fd 1 and 2 (child processes, C code) are captured as well. Other threads' output arrives as `:output` events and in `repl-output`. Output written before a stop goes to `repl-output`. `input()` raises `EOFError`.
 - **One evaluation at a time.** The helper runs code on Python's main thread. Several Lisp threads can share a connection: requests queue up, replies are routed by id, and a stop belongs to the request that raised it. `repl-interrupt`, `repl-connection-info` and `repl-list-threads` answer while code runs.
+- **Concurrent calls (0.4.0).** `repl-concurrent-p` is true: repl-protocol 0.11.0 lets calls from several threads through side by side; debugger calls still take turns (repl-protocol#60).
 - **Timeouts.** `repl-eval ... :timeout s` signals `repl-timeout` with restarts `keep-waiting` and `interrupt`. If you unwind, the request is abandoned; a stop it ends in later still shows in `repl-debugger-state`.
 - **Reload** compiles the module again from its source each time. It reloads the named module only, as `importlib.reload` does.
 - **Live frames.** Assigning to a local with `repl-eval-in-frame` changes the running frame on Python 3.13 and newer (PEP 667).
