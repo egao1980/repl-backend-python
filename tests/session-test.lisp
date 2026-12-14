@@ -17,6 +17,24 @@
 
 ;;; What the shared conformance suite does not cover.
 
+;;; Start-up reads few stdlib files: on a cold or busy disk (Windows CI) each
+;;; costs a read and the spawn waits for the port file (issue #10).
+(deftest lean-start-up
+  (with-session (conn)
+    (testing "heavy modules are not imported before they are needed"
+      (ok (equal (value (repl-eval conn (lines "import sys"
+                                               "[m for m in ('argparse', 'asyncio', 'platform', 'secrets', 'hmac', 'shutil', 'tempfile') if m in sys.modules]")))
+                 "[]")))
+    (testing "top-level await imports asyncio itself"
+      (ok (equal (value (repl-eval conn (lines "async def lean_f():" "    return 'done'" "await lean_f()")))
+                 "'done'")))
+    (testing "the session reports its interpreter without platform"
+      (let ((info (repl-connection-info conn)))
+        (ok (equal (value (repl-eval conn "import platform; platform.python_version()"))
+                   (format nil "'~A'" (connection-info-version info))))
+        (ok (equal (value (repl-eval conn "platform.python_implementation()"))
+                   (format nil "'~A'" (connection-info-implementation info))))))))
+
 (deftest eval-values
   (with-session (conn)
     (testing "the value of a trailing expression is the one value"

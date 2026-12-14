@@ -22,9 +22,7 @@ Threads: the main thread runs user code (so SIGINT reaches it), one thread
 reads requests, one writes replies, one pumps what is written to fd 1 and 2.
 """
 
-import argparse
 import ast
-import asyncio
 import builtins
 import codecs
 import collections
@@ -39,10 +37,8 @@ import json
 import keyword
 import linecache
 import os
-import platform
 import queue
 import reprlib
-import secrets
 import signal
 import socket
 import sys
@@ -57,10 +53,29 @@ try:
 except ImportError:  # pragma: no cover
     select = None
 
+# Start-up reads as few stdlib files as it can: on a cold or busy disk
+# (Windows CI) each module costs a read, and the client waits for the port
+# file (issue #10). So no asyncio (imported for top-level await only), no
+# platform (WMI on Windows), no secrets / hmac (OpenSSL's DLLs).
+try:
+    from _operator import _compare_digest as compare_digest
+except ImportError:  # pragma: no cover
+    from hmac import compare_digest
+
 if sys.version_info < (3, 9):
-    sys.exit("repl_server.py needs Python 3.9 or newer, this is %s" % platform.python_version())
+    sys.exit("repl_server.py needs Python 3.9 or newer, this is %s" % sys.version.split()[0])
 
 SERVER_VERSION = "0.1.0"
+# platform.python_implementation()'s names, without importing platform
+IMPLEMENTATIONS = {"cpython": "CPython", "pypy": "PyPy", "ironpython": "IronPython",
+                   "jython": "Jython", "graalpy": "GraalVM"}
+
+
+def machine():
+    """platform.machine() without platform (it asks WMI on Windows)."""
+    if os.name == "nt":
+        return os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE", "")
+    return os.uname().machine
 RESULT = "__repl_value__"
 PART_CAP = 100          # inspector: items, elements and attributes shown
 RESULT_CAP = 256        # eval values kept for the inspector
@@ -937,7 +952,7 @@ class Server:
         lines = conn.makefile("rb")
         hello = self.parse(lines.readline())
         if (hello is None or hello.get("op") != "hello"
-                or not secrets.compare_digest(str(hello.get("token", "")), self.token)):
+                or not compare_digest(str(hello.get("token", "")), self.token)):
             conn.sendall(json.dumps({"id": (hello or {}).get("id"),
                                      "error": {"kind": "protocol", "message": "bad hello or token"}}
                                     ).encode() + b"\n")
@@ -969,12 +984,13 @@ class Server:
 
     def info(self):
         return {"pid": os.getpid(),
-                "implementation": platform.python_implementation(),
-                "version": platform.python_version(),
+                "implementation": IMPLEMENTATIONS.get(sys.implementation.name,
+                                                      sys.implementation.name),
+                "version": "%d.%d.%d" % sys.version_info[:3],
                 "server_version": SERVER_VERSION,
                 "context": "__main__",
                 "executable": sys.executable,
-                "features": [sys.platform, os.name, platform.machine(),
+                "features": [sys.platform, os.name, machine(),
                              "python%d.%d" % sys.version_info[:2]]}
 
     # --- interrupt --------------------------------------------------------
@@ -1137,6 +1153,7 @@ class Server:
         target = globals_ if locals_ is None else locals_
         try:
             if compiled.co_flags & inspect.CO_COROUTINE:
+                import asyncio
                 asyncio.run(eval(compiled, globals_, locals_))
             else:
                 exec(compiled, globals_, locals_)
@@ -2003,19 +2020,57 @@ def write_port_file(path, port, token):
     os.replace(temporary, path)
 
 
+USAGE = """usage: repl_server.py [--host HOST] [--port N] [--port-file PATH]
+                      [--token SECRET] [--keep] [--no-capture-fds]
+
+Python session helper of repl-backend-python.
+
+  --host HOST         address to listen on (default 127.0.0.1)
+  --port N            port to listen on (default: a free one)
+  --port-file PATH    write 'PORT TOKEN' here once listening
+  --token SECRET      shared secret a client must send (default:
+                      $REPL_SERVER_TOKEN, else a random one)
+  --keep              keep the session when the client leaves and wait for
+                      the next one
+  --no-capture-fds    leave fd 1 and 2 alone (only sys.stdout / sys.stderr
+                      are captured)
+"""
+
+
+def parse_args(argv):
+    """The options, as a namespace. No argparse: it imports shutil, lzma, bz2,
+    gettext and locale, and start-up reads as few files as it can."""
+    args = types.SimpleNamespace(host="127.0.0.1", port=0, port_file=None,
+                                 token=os.environ.get("REPL_SERVER_TOKEN"),
+                                 keep=False, no_capture_fds=False)
+    values = {"--host": "host", "--port": "port", "--port-file": "port_file", "--token": "token"}
+    flags = {"--keep": "keep", "--no-capture-fds": "no_capture_fds"}
+    argv = list(argv)
+    while argv:
+        option = argv.pop(0)
+        name, given = option.split("=", 1) if "=" in option else (option, None)
+        if option in ("-h", "--help"):
+            sys.stdout.write(USAGE)
+            sys.exit(0)
+        elif option in flags:
+            setattr(args, flags[option], True)
+        elif name in values and (given is not None or argv):
+            value = given if given is not None else argv.pop(0)
+            if name == "--port":
+                try:
+                    value = int(value)
+                except ValueError:
+                    sys.exit("repl_server.py: --port needs a number, not %r" % value)
+            setattr(args, values[name], value)
+        else:
+            sys.stderr.write(USAGE)
+            sys.exit("repl_server.py: bad option %r" % option)
+    return args
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Python session helper of repl-backend-python")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--port-file", help="write 'PORT TOKEN' here once listening")
-    parser.add_argument("--token", default=os.environ.get("REPL_SERVER_TOKEN"),
-                        help="shared secret a client must send (default: a random one)")
-    parser.add_argument("--keep", action="store_true",
-                        help="keep the session when the client leaves and wait for the next one")
-    parser.add_argument("--no-capture-fds", action="store_true",
-                        help="leave fd 1 and 2 alone (only sys.stdout / sys.stderr are captured)")
-    args = parser.parse_args(argv)
-    token = args.token or secrets.token_hex(16)
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    token = args.token or os.urandom(16).hex()
     listener = socket.create_server((args.host, args.port))
     port = listener.getsockname()[1]
     log = os.fdopen(os.dup(2), "w", buffering=1, errors="replace")

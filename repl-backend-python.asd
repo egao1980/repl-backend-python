@@ -1,5 +1,5 @@
 (defsystem "repl-backend-python"
-  :version "0.4.0"
+  :version "0.4.1"
   :description "Python backend for repl-protocol: a live Python process as a session (eval, debugger, inspector, look-up, trace)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -22,7 +22,7 @@
   :in-order-to ((test-op (test-op "repl-backend-python/tests"))))
 
 (defsystem "repl-backend-python/tests"
-  :depends-on ("repl-backend-python" "repl-protocol/conformance" "process-backend-uiop" "rove"
+  :depends-on ("repl-backend-python" "repl-protocol/conformance" (:version "process-backend-uiop" "0.3.9") "rove"
                (:feature :sbcl (:require "sb-introspect")))
   :pathname "tests"
   :serial t
