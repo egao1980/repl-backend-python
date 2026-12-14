@@ -64,16 +64,10 @@
            (when (> (get-internal-real-time) deadline) (return nil))
            (sleep 0.02)))
 
-(defun remove-directory (directory &optional (seconds 10))
-  "Delete DIRECTORY and its files. Windows refuses a file a just-killed helper
-still has open, so retry for SECONDS."
-  (loop with deadline = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
-        do (handler-case
-               (return (uiop:delete-directory-tree directory :validate t
-                                                             :if-does-not-exist :ignore))
-             (file-error (e)
-               (when (> (get-internal-real-time) deadline) (error e))
-               (sleep 0.2)))))
+(defun remove-directory (directory)
+  "Delete DIRECTORY and its files. A killed helper's tree has exited by now
+(Windows too), so its open files are closed."
+  (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))
 
 (defmacro with-temporary-directory ((directory) &body body)
   `(let ((,directory (uiop:ensure-directory-pathname

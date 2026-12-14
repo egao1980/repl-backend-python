@@ -109,15 +109,12 @@ that already exited are dropped. → NIL"
     (process-protocol:process-error () nil))
   nil)
 
-(defun remove-log-file (file &optional (seconds 5))
-  "Delete FILE. Windows refuses while a dying helper (or the interpreter its
-launcher started) still has it open, so retry for SECONDS. → true when gone"
-  (loop with deadline = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
-        do (unless (probe-file file) (return t))
-           (handler-case (progn (delete-file file) (return t))
-             (file-error ()
-               (when (> (get-internal-real-time) deadline) (return nil))
-               (sleep 0.1)))))
+(defun remove-log-file (file)
+  "Delete FILE. The helper is gone by now: REPL-DISCONNECT reaped it, and a
+tree kill returns once every process of the tree has exited (Windows too:
+process-backend-uiop 0.3.9). → true when gone"
+  (handler-case (progn (uiop:delete-file-if-exists file) t)
+    (file-error () nil)))
 
 (defun temporary-file (stamp type)
   (merge-pathnames (format nil "repl-python-~A.~A" stamp type) (uiop:temporary-directory)))
