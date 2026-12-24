@@ -22,7 +22,8 @@
   :in-order-to ((test-op (test-op "repl-backend-python/tests"))))
 
 (defsystem "repl-backend-python/tests"
-  :depends-on ("repl-backend-python" "repl-protocol/conformance" (:version "process-backend-uiop" "0.3.9") "rove"
+  :depends-on ("repl-backend-python" "repl-protocol/conformance" (:version "process-backend-uiop" "0.3.9") (:version "rove" "0.15.1")
+               (:version "rove-fixtures" "0.1.2")
                (:feature :sbcl (:require "sb-introspect")))
   :pathname "tests"
   :serial t
