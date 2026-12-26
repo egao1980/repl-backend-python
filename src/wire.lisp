@@ -4,7 +4,7 @@
 ;;; over a loopback socket. One reader thread routes replies by request id,
 ;;; keeps the debugger stack and queues events.
 
-(defvar *json* (json-backend-jzon:make-jzon-backend)
+(defvar *json* (json-protocol:make-builtin-backend)
   "Our own JSON backend: nobody else's *JSON-BACKEND* changes the wire.")
 
 (defclass python-debugger-state (debugger-state)

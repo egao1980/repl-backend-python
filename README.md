@@ -4,7 +4,7 @@ Python backend for [`repl-protocol`](https://github.com/egao1980/repl-protocol):
 
 - Works with Python 3.9 and newer. Tested on 3.9, 3.12, 3.13, 3.14, 3.15 and free-threaded 3.15 (macOS). CI runs the suite on Linux, macOS and Windows with the runner's Python.
 - The Python side is one file, `python/repl_server.py`, standard library only. It does for Python what Swank does for Lisp.
-- Lisp and the helper talk over a loopback TCP socket, one JSON object per line (`json-protocol` with jzon, `io-socket`).
+- Lisp and the helper talk over a loopback TCP socket, one JSON object per line (`json-protocol`, `io-socket`).
 - Alpha: the API follows repl-protocol 0.6, which is new as well.
 
 ```lisp
