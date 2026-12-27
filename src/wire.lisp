@@ -239,7 +239,7 @@ late reply is dropped, though a stop in it still joins the debugger stack."
                                           :description (jget frame "description")))
        frames))
 
-(defun parse-debugger-state (debug request-id)
+(defun parse-debugger-state (debug request-id output)
   (make-instance 'python-debugger-state
                  :id (jget debug "id")
                  :kind (stop-kind (jget debug "kind"))
@@ -249,6 +249,7 @@ late reply is dropped, though a stop in it still joins the debugger stack."
                  :level (jget debug "level")
                  :condition (jget debug "condition")
                  :condition-type (jget debug "type")
+                 :output output
                  :restarts (loop for restart in (jlist debug "restarts")
                                  for i from 0
                                  collect (make-instance 'restart-info
@@ -270,10 +271,11 @@ late reply is dropped, though a stop in it still joins the debugger stack."
 
 (defun dispatch-reply (conn id message)
   (let* ((debug (jget message "debug"))
-         (state (and debug (parse-debugger-state debug id))))
+         ;; what the run wrote before it stopped
+         (output (or (jget message "output") ""))
+         (state (and debug (parse-debugger-state debug id output))))
     (when state
-      ;; what the run wrote before it stopped
-      (session-note-output conn (or (jget message "output") ""))
+      (session-note-output conn output)
       (enter-stop conn state))
     (let ((late nil))
       (bt2:with-lock-held ((wire-lock conn))
