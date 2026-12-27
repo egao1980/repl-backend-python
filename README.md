@@ -60,7 +60,7 @@ An error does not end the request. `repl-eval` returns a `debugger-state`; the f
 | `:step` | `breakpoint()` in your code is a live stop with restarts `ABORT` and `CONTINUE`. `repl-step conn frame :mode :into / :next / :out` moves line by line. |
 | `:inspect` `:inspect-frame-var` `:inspect-condition` | Views with the type, items or elements (first 100) and attributes; `repl-inspect-part` goes deeper, `repl-inspector-pop` / `-next` move in the history. Views run no code of the object: a property is listed, not called. |
 | `:describe` `:documentation` `:arglist` `:completions` `:apropos` `:find-definitions` | Dotted names, read from type and instance dictionaries. A look-up never imports: a `:context` module that is not loaded signals `repl-remote-error` ("module X is not loaded; load it first"). It never runs code of your objects either (see below). |
-| `:trace-function` `:trace-values` `:trace-all` | `repl-trace conn "pkg.func"` wraps one function. `repl-trace conn :all` reports every Python-level call made during evaluations. Entries are `:trace` events: `0: add(4, b=4)`, `0: add returned 8`. |
+| `:trace-function` `:trace-values` `:trace-all` | `repl-trace conn "pkg.func"` wraps one function. `repl-trace conn :all` reports every Python-level call made during evaluations. Entries are `:trace` events: `0: add(4, b=4)`, `0: add returned 8`, `0: add raised TypeError(...)`. With `:all` the exception itself needs Python 3.12; before, `add raised an exception`. |
 | `:threads` | `threading.enumerate()`. |
 
 Missing on purpose: `:restarts` (Python has none of its own), `:restart-frame`, `:return-from-frame`, `:patch-live-frame`, `:inspect-actions`, `:xref`, `:macroexpand`, `:kill-thread`, `:channels`. These operations signal `repl-not-supported`.
