@@ -802,6 +802,45 @@ signal repl-remote-error."
       (sleep 0.2)
       (ok (null (trace-texts conn))))))
 
+(deftest trace-all-calls-that-raise
+  ;; #3: such a call was reported as "returned None"
+  (with-session (conn)
+    (repl-eval conn (lines "def parse(n):" "    if n == 0:" "        raise ValueError('bad')"
+                           "    parse(n - 1)"
+                           "def items():" "    yield None" "    raise KeyError('k')"
+                           "def nothing():" "    pass"
+                           "def process():"
+                           "    try:" "        parse(1)" "    except ValueError:" "        nothing()"
+                           "    try:" "        list(items())" "    except KeyError:" "        pass"))
+    ;; the exception itself comes from sys.monitoring, new in Python 3.12
+    (let ((typed (python-at-least-p conn 3 12)))
+      (flet ((traces (code count)
+               (repl-events conn :clear t)
+               (repl-eval conn code)
+               (wait-until (lambda () (>= (length (trace-texts conn)) count)))
+               (trace-texts conn))
+             (raised (depth name exception)
+               (format nil "~A~D: ~A raised ~A"
+                       (make-string (* 2 depth) :initial-element #\Space) depth name
+                       (if typed exception "an exception"))))
+        (repl-trace conn :all)
+        (ok (equal (traces "process()" 12)
+                   (list "0: process()" "  1: parse(n=1)" "    2: parse(n=0)"
+                         (raised 2 "parse" "ValueError('bad')")
+                         (raised 1 "parse" "ValueError('bad')")
+                         "  1: nothing()" "  1: nothing returned None"
+                         "  1: items()" "  1: items returned None"
+                         "  1: items()" (raised 1 "items" "KeyError('k')")
+                         "0: process returned None")))
+        (testing "an evaluation that ends in the exception"
+          (ok (equal (traces "parse(0)" 2)
+                     (list "0: parse(n=0)" (raised 0 "parse" "ValueError('bad')"))))
+          (leave-debugger conn))
+        (testing "off again, then on"
+          (repl-untrace conn :all)
+          (repl-trace conn :all)
+          (ok (equal (traces "nothing()" 2) '("0: nothing()" "0: nothing returned None"))))))))
+
 (deftest concurrency
   (with-session (conn)
     (testing "two Lisp threads evaluate on one connection"

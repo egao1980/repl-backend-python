@@ -36,6 +36,7 @@ import itertools
 import json
 import keyword
 import linecache
+import opcode
 import os
 import queue
 import reprlib
@@ -645,6 +646,17 @@ class Activation:
         return text
 
 
+def unwinding_p(frame):
+    """True when FRAME, seen by a profiler's "return" event with None, is left by
+    an exception: it does not stand at a return or yield. (3.13 stands after the
+    yield, at RESUME.)"""
+    at = frame.f_lasti
+    if at < 0:
+        return True
+    operation = opcode.opname[frame.f_code.co_code[at]]
+    return not operation.startswith(("RETURN_", "YIELD_", "RESUME"))
+
+
 class Stop:
     """A debugger stop: an error with its traceback, or a live breakpoint."""
 
@@ -789,6 +801,8 @@ class Server:
         self.parts = []
         self.traced = {}            # (context, name) -> (owner, attr, raw, new)
         self.trace_all = False
+        self.unwind_tool = None     # sys.monitoring tool id while trace :all is on
+        self.unwinding = None       # (thread, code, depth, name) of the exit unwound reports
         self.trace_depth = 0
         self.profiling = False
         self.muted = 0              # > 0 while the helper formats trace text
@@ -1929,6 +1943,7 @@ class Server:
         context = request.get("context") or "__main__"
         if spec == ":all":
             self.trace_all = True
+            self.watch_unwinding(True)
             return self.traced_names()
         if (context, spec) in self.traced:
             self.untrace((context, spec))
@@ -1973,11 +1988,42 @@ class Server:
         context = request.get("context") or "__main__"
         if spec == ":all":
             self.trace_all = False
+            self.watch_unwinding(False)
             for key in list(self.traced):
                 self.untrace(key)
         elif (context, spec) in self.traced:
             self.untrace((context, spec))
         return self.traced_names()
+
+    def watch_unwinding(self, on):
+        """Have unwound called for a call that ends with an exception (Python 3.12)."""
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is None or on == (self.unwind_tool is not None):
+            return
+        if on:
+            free = [tool for tool in (4, 3, 5) if monitoring.get_tool(tool) is None]
+            if not free:            # taken: such calls are traced without the exception
+                return
+            self.unwind_tool = free[0]
+            monitoring.use_tool_id(self.unwind_tool, "repl-backend-python")
+            monitoring.register_callback(self.unwind_tool, monitoring.events.PY_UNWIND, self.unwound)
+            monitoring.set_events(self.unwind_tool, monitoring.events.PY_UNWIND)
+        else:
+            monitoring.set_events(self.unwind_tool, 0)
+            monitoring.register_callback(self.unwind_tool, monitoring.events.PY_UNWIND, None)
+            monitoring.free_tool_id(self.unwind_tool)
+            self.unwind_tool = None
+
+    def unwound(self, code, offset, exc):
+        """sys.monitoring callback, right after the profiler saw the same exit."""
+        pending = self.unwinding
+        if pending is None or pending[:2] != (threading.get_ident(), code):
+            return
+        self.unwinding = None
+        try:
+            self.trace_outcome(pending[2], pending[3], "raised", exc)
+        except Exception:
+            pass
 
     def profiler(self, frame, event, arg):
         """sys.setprofile hook of trace :all: every Python-level call of a run."""
@@ -2004,7 +2050,12 @@ class Server:
                 self.trace_depth += 1
             else:
                 self.trace_depth = max(0, self.trace_depth - 1)
-                self.trace_event(self.trace_depth, "%s returned %s" % (name, short(arg)))
+                if arg is not None or not unwinding_p(frame):
+                    self.trace_event(self.trace_depth, "%s returned %s" % (name, short(arg)))
+                elif self.unwind_tool is None:
+                    self.trace_event(self.trace_depth, "%s raised an exception" % name)
+                else:       # unwound, called next, has the exception
+                    self.unwinding = (threading.get_ident(), code, self.trace_depth, name)
         except Exception:
             pass
         finally:
